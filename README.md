@@ -48,9 +48,40 @@ BLAST defaults to mainnet and broadcasts real transactions. Each load-test trans
 
 At the default settings, 100 setup outputs at 24 satoshis each allocate 2,400 satoshis to load-test fees, in addition to the setup transaction fee.
 
+## Scaling test network (tstn)
+
+The tstn network has no WhatsOnChain UTXO API, so **Fetch UTXOs** is disabled for it. Fund the address out of band and paste the funding transactions into **Import UTXOs** instead.
+
+1. Select **Scaling Testnet (tstn)**. The Host URL defaults to `https://broadcast.whatsonchain.com/tstn`. Selecting it without an API key also sets **Batch Size** to 1.
+2. Generate or import a key and copy the displayed address. Keep the WIF: it is the only way to spend the funds.
+3. Fund the address, as described in [Funding a tstn address](#funding-a-tstn-address).
+4. Paste the funding transactions into **Import UTXOs** and select it. Every output paying the address is imported. Separate several transactions or `txid:vout:satoshis` entries with newlines; duplicates are ignored. Each import replaces the previous one, so paste everything at once.
+5. Continue from **Build & Broadcast** as usual.
+
+Import works on any network, so it also suits funding that WhatsOnChain has not indexed yet.
+
+Without an **API Key** the tstn broadcaster applies its anonymous tier: 600 transactions per minute and one transaction per `/txs` request, so keep **Batch Size** at 1 or supply a key. BLAST waits and retries when the broadcaster answers `429`.
+
+### Funding a tstn address
+
+BLAST needs the funding transaction, or its outpoints, rather than a balance lookup. Any tstn wallet or funding service you have access to will do, as long as it can show you one of:
+
+- the raw transaction hex, in Extended Format or plain;
+- the outpoint and amount, entered as `txid:vout:satoshis`.
+
+Plan for about 27.4 satoshis per output at the default 24 satoshis per output, so 100,000 satoshis covers about 3,600 outputs. Several smaller payments work as well as one large one: paste them all into **Import UTXOs** together, one per line, and the setup step spends every imported output. No separate consolidation is needed.
+
+After a setup, BLAST puts the change output back into **Import UTXOs** and keeps it across reloads, so the leftover balance can fund the next setup. If a large setup fails or is stopped after its split transaction was broadcast, the unspent split outputs are offered the same way, so **Build & Broadcast** can retry without new funding.
+
+## Large output counts
+
+**Output Count** has no upper limit, so check it before broadcasting on mainnet: any count your balance covers is spent. An **Output Count** above 10,000 is spread over several setup transactions of at most 10,000 outputs each. BLAST first broadcasts a split transaction with one output per setup transaction, sized to cover that transaction's outputs and fee exactly, then broadcasts the setup transactions in order. The load test runs through all of them in sequence.
+
+Each output costs its **Sats Per Output** plus about 3.4 satoshis of setup fee, so 1 BSV at 24 satoshis per output yields about 3.6 million outputs. If a setup broadcast fails partway, BLAST keeps the setup transactions already broadcast and puts the unspent split outputs into **Import UTXOs**. **Stop Setup & Enable Blast** stops after the current setup transaction and lets the test start on the setup transactions already broadcast. For export, BLAST retains the most recent 200,000 transaction IDs.
+
 ## Arcade connection
 
-The default host is `https://arcade-v2-us-1.bsvblockchain.tech`. The target service must permit requests from the browser and expose these interfaces:
+The default host is the WhatsOnChain broadcaster for the selected network (`https://broadcast.whatsonchain.com/`, `/testnet/` or `/tstn`). The target service must permit requests from the browser and expose these interfaces:
 
 | Interface | Purpose |
 | --- | --- |
@@ -75,6 +106,8 @@ Broadcast requests include `X-CallbackToken` to associate them with the status s
 | [src/App.jsx](src/App.jsx) | Configuration, funding, setup and test controls. |
 | [src/buildSetupTx.js](src/buildSetupTx.js) | Setup transaction construction and signing. |
 | [src/blastWorker.js](src/blastWorker.js) | Load-test transaction construction and batch submission. |
+| [src/importUtxos.js](src/importUtxos.js) | Parsing pasted funding transactions and `txid:vout:satoshis` entries. |
+| [src/postWithRetry.js](src/postWithRetry.js) | Broadcast `POST` with retry on `429`. |
 | [src/SseStream.jsx](src/SseStream.jsx) | Live status events. |
 | [src/woc.js](src/woc.js) | WhatsOnChain UTXO lookup. |
 

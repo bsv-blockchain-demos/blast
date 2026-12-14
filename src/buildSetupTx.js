@@ -6,7 +6,7 @@ const P2PKH_INPUT_SIZE = 148  // 32 + 4 + 1 + 107 + 4
 const P2PKH_OUTPUT_SIZE = 34  // 8 + 1 + 25
 const TX_OVERHEAD = 10        // 4 + 1 + 1 + 4
 
-function estimateFee(inputCount, outputCount, hasChange) {
+export function estimateFee(inputCount, outputCount, hasChange) {
   const size = TX_OVERHEAD
     + inputCount * P2PKH_INPUT_SIZE
     + outputCount * P2PKH_OUTPUT_SIZE
@@ -23,13 +23,18 @@ function txidToHashBytes(txidHex) {
   return bytes.reverse()
 }
 
-export async function buildSetupTx({ utxos, privateKey, address, outputCount, satoshisPerOutput }) {
+export function buildSetupTx({ utxos, privateKey, address, outputCount, satoshisPerOutput }) {
+  return buildFanoutTx({ utxos, privateKey, address, values: new Array(outputCount).fill(satoshisPerOutput) })
+}
+
+// Spend `utxos` into one P2PKH output per entry of `values`, plus change back to `address`.
+export async function buildFanoutTx({ utxos, privateKey, address, values }) {
   const p2pkh = new P2PKH()
   const addressLock = p2pkh.lock(address)
 
   const totalIn = utxos.reduce((s, u) => s + u.value, 0)
-  const totalSetupOut = outputCount * satoshisPerOutput
-  const fee = estimateFee(utxos.length, outputCount, true)
+  const totalSetupOut = values.reduce((s, v) => s + v, 0)
+  const fee = estimateFee(utxos.length, values.length, true)
   const change = totalIn - totalSetupOut - fee
 
   if (totalIn < totalSetupOut + fee) {
@@ -61,8 +66,8 @@ export async function buildSetupTx({ utxos, privateKey, address, outputCount, sa
     })
   }
 
-  for (let i = 0; i < outputCount; i++) {
-    tx.addOutput({ lockingScript: addressLock, satoshis: satoshisPerOutput })
+  for (const satoshis of values) {
+    tx.addOutput({ lockingScript: addressLock, satoshis })
   }
 
   if (change > 546) {

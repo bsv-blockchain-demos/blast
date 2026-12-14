@@ -1,4 +1,5 @@
 import { Transaction, Script, P2PKH, PrivateKey } from '@bsv/sdk'
+import { postWithRetry } from './postWithRetry.js'
 
 // OP_FALSE OP_RETURN 7e57 → 0x00 0x6a 0x02 0x7e 0x57
 const RETURN_SCRIPT = Script.fromHex('006a027e57')
@@ -18,10 +19,20 @@ function txidToHashBytes(txidHex) {
 
 let aborted = false
 let timer = null
-let setupHashBytes = null // cached once per worker lifetime
+const setupHashBytes = new Map() // setup txid → hash bytes
+
+// Map a flat output index across all setup transactions to its (txid, vout).
+function locateOutput(setups, index) {
+  for (const { txid, count } of setups) {
+    if (index < count) return { txid, vout: index }
+    index -= count
+  }
+  throw new Error(`Output index out of range`)
+}
 
 async function buildBlastTx(setupTxid, vout, satoshisPerOutput) {
-  if (!setupHashBytes) setupHashBytes = txidToHashBytes(setupTxid)
+  if (!setupHashBytes.has(setupTxid)) setupHashBytes.set(setupTxid, txidToHashBytes(setupTxid))
+  const hashBytes = setupHashBytes.get(setupTxid)
 
   const lockingScript = workerP2PKH.lock(workerAddress)
   const stubOutputs = new Array(vout + 1)
@@ -31,7 +42,7 @@ async function buildBlastTx(setupTxid, vout, satoshisPerOutput) {
   tx.addInput({
     sourceTXID: setupTxid,
     sourceOutputIndex: vout,
-    sourceTransaction: { outputs: stubOutputs, hash: () => setupHashBytes },
+    sourceTransaction: { outputs: stubOutputs, hash: () => hashBytes },
     unlockingScriptTemplate: workerP2PKH.unlock(workerPrivateKey, 'all', false, satoshisPerOutput, lockingScript),
     sequence: 0xFFFFFFFF
   })
@@ -45,12 +56,10 @@ async function broadcastBatch(hostUrl, txs, callbackToken, apiKey) {
   const headers = { 'Content-Type': 'application/octet-stream' }
   if (callbackToken) headers['X-CallbackToken'] = callbackToken
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`
-  const res = await fetch(`${hostUrl}/txs`, {
-    method: 'POST',
+  const res = await postWithRetry(`${hostUrl}/txs`, {
     headers,
-    body: new Uint8Array(rawTxs.flat()),
-    signal: AbortSignal.timeout(3_000)
-  })
+    body: new Uint8Array(rawTxs.flat())
+  }, { timeoutMs: 3_000, isAborted: () => aborted })
 
   if (!res.ok) {
     const text = await res.text().catch(() => res.status.toString())
@@ -70,9 +79,10 @@ self.onmessage = async ({ data }) => {
 
   if (data.type !== 'start') return
 
-  const { hostUrl, setupTxid, setupOutputCount, satoshisPerOutput, startVout, batchSize, intervalMs, wif, address, callbackToken, apiKey } = data
+  const { hostUrl, setups, satoshisPerOutput, startVout, batchSize, intervalMs, wif, address, callbackToken, apiKey } = data
   aborted = false
-  setupHashBytes = null
+  setupHashBytes.clear()
+  const setupOutputCount = setups.reduce((s, x) => s + x.count, 0)
   workerP2PKH = new P2PKH()
   workerPrivateKey = PrivateKey.fromWif(wif)
   workerAddress = address
@@ -89,7 +99,8 @@ self.onmessage = async ({ data }) => {
     const txs = []
     const txids = []
     for (let v = nextVout; v < batchEnd; v++) {
-      const tx = await buildBlastTx(setupTxid, v, satoshisPerOutput)
+      const { txid, vout } = locateOutput(setups, v)
+      const tx = await buildBlastTx(txid, vout, satoshisPerOutput)
       txs.push(tx)
       txids.push(tx.id('hex'))
     }
