@@ -2,7 +2,9 @@ import { useState, useRef, useEffect, useMemo } from 'react'
 import { PrivateKey, P2PKH, WalletClient } from '@bsv/sdk'
 import { QRCodeSVG } from 'qrcode.react'
 import { fetchUTXOs } from './woc.js'
-import { buildSetupTx } from './buildSetupTx.js'
+import { importUTXOs } from './importUtxos.js'
+import { postWithRetry } from './postWithRetry.js'
+import { buildSetupTx, buildFanoutTx, estimateFee } from './buildSetupTx.js'
 import SseStream from './SseStream.jsx'
 import { TxidCopy } from './Txid.jsx'
 
@@ -10,6 +12,12 @@ const PERSIST_KEY = 'blast_state'
 const WIF_KEY = 'blast_wif'
 const API_KEY_KEY = 'blast_api_key'
 const CALLBACK_TOKEN_KEY = 'blast_callback_token'
+// Unspent split outputs left by a failed or stopped setup, as Import UTXOs text.
+const UNSPENT_KEY = 'blast_unspent_split'
+// Larger output counts are spread over several setup transactions funded by one split transaction.
+const MAX_OUTPUTS_PER_SETUP_TX = 10_000
+// Keep at most this many txids for export so multi-million output runs don't exhaust tab memory.
+const MAX_EXPORT_TXIDS = 200_000
 
 function getOrCreateCallbackToken() {
   let t = sessionStorage.getItem(CALLBACK_TOKEN_KEY)
@@ -33,6 +41,12 @@ function loadPersist() {
   try { return JSON.parse(localStorage.getItem(PERSIST_KEY)) ?? {} } catch { return {} }
 }
 
+// Setup transactions as [{ txid, count }], including state saved before multi-setup support.
+function loadSetups(saved) {
+  if (Array.isArray(saved.setups)) return saved.setups
+  return saved.setupTxid ? [{ txid: saved.setupTxid, count: saved.setupOutputCount ?? 0 }] : []
+}
+
 function savePersist(obj) {
   try { localStorage.setItem(PERSIST_KEY, JSON.stringify(obj)) } catch {}
 }
@@ -43,6 +57,17 @@ function loadWif() {
 
 function saveWif(wif) {
   try { localStorage.setItem(WIF_KEY, wif) } catch {}
+}
+
+function loadUnspent() {
+  try { return localStorage.getItem(UNSPENT_KEY) ?? '' } catch { return '' }
+}
+
+function saveUnspent(text) {
+  try {
+    if (text) localStorage.setItem(UNSPENT_KEY, text)
+    else localStorage.removeItem(UNSPENT_KEY)
+  } catch {}
 }
 
 function loadApiKey() {
@@ -59,6 +84,7 @@ function saveApiKey(apiKey) {
 const DEFAULT_HOST_URLS = {
   main: 'https://broadcast.whatsonchain.com/',
   test: 'https://broadcast.whatsonchain.com/testnet/',
+  tstn: 'https://broadcast.whatsonchain.com/tstn',
 }
 const LEGACY_DEFAULT_HOST_URL = 'https://arcade-v2-us-1.bsvblockchain.tech'
 
@@ -83,8 +109,8 @@ export default function App() {
   const [setupError, setSetupError] = useState('')
 
   const [utxos, setUtxos] = useState(null)
-  const [setupTxid, setSetupTxid] = useState(() => loadPersist().setupTxid ?? '')
-  const [setupOutputCount, setSetupOutputCount] = useState(() => loadPersist().setupOutputCount ?? 0)
+  const [utxoImport, setUtxoImport] = useState(() => loadUnspent())
+  const [setups, setSetups] = useState(() => loadSetups(loadPersist()))
   const [setupSatoshisPerOutput, setSetupSatoshisPerOutput] = useState(() => loadPersist().satoshisPerOutput ?? 24)
   const [nextVout, setNextVout] = useState(() => loadPersist().nextVout ?? 0)
 
@@ -98,6 +124,10 @@ export default function App() {
   if (callbackTokenRef.current === null) callbackTokenRef.current = getOrCreateCallbackToken()
 
   const workerRef = useRef(null)
+  const setupStopRef = useRef(false)
+  const setupRunningRef = useRef(false)
+  // Set when a blast starts while setup is still broadcasting; that blast then owns the cursor.
+  const blastDuringSetupRef = useRef(false)
   const tpsCounterRef = useRef({ count: 0, lastTime: Date.now() })
   const allTxidsRef = useRef([])
 
@@ -128,6 +158,15 @@ export default function App() {
     saveWif(wif)
   }
 
+  const setupTxid = setups[0]?.txid ?? ''
+  const setupOutputCount = setups.reduce((s, x) => s + x.count, 0)
+
+  function recordTxid(txid) {
+    const txids = allTxidsRef.current
+    txids.push(txid)
+    if (txids.length > MAX_EXPORT_TXIDS * 1.1) allTxidsRef.current = txids.slice(-MAX_EXPORT_TXIDS)
+  }
+
   function addLog(entry) {
     setLog(prev => [{ id: Date.now() + Math.random(), time: ts(), ...entry }, ...prev].slice(0, 5000))
   }
@@ -155,12 +194,13 @@ export default function App() {
   function changeNetwork(next) {
     setNetwork(next)
     if (isDefaultHostUrl(hostUrl)) setHostUrl(DEFAULT_HOST_URLS[next])
+    // The anonymous tstn tier accepts one transaction per /txs request.
+    if (next === 'tstn' && !apiKey.trim()) setBatchSize(1)
   }
 
   function resetSetup() {
     savePersist({ hostUrl, network, satoshisPerOutput })
-    setSetupTxid('')
-    setSetupOutputCount(0)
+    setSetups([])
     setNextVout(0)
     setPhase('idle')
     setSetupStatus('')
@@ -208,68 +248,172 @@ export default function App() {
     }
   }
 
+  function handleImportUTXOs() {
+    setSetupError('')
+    if (!address) { setSetupError('Invalid WIF key'); return }
+    try {
+      const data = importUTXOs(utxoImport, address)
+      const total = data.reduce((s, u) => s + u.value, 0)
+      setUtxos(data)
+      setSetupStatus(`${data.length} UTXOs · ${total.toLocaleString()} sats`)
+      addLog({ type: 'info', msg: `Imported ${data.length} UTXOs (${total.toLocaleString()} sats) for ${address}` })
+    } catch (err) {
+      setSetupError(err.message)
+      setSetupStatus('')
+    }
+  }
+
   async function handleBroadcastSetup() {
     setSetupError('')
     if (!address) { setSetupError('Invalid WIF key'); return }
     try {
       const privateKey = PrivateKey.fromWif(wifKey.trim())
+      const count = parseInt(outputCount)
+      const satsEach = parseInt(satoshisPerOutput)
+      if (!(count > 0)) { setSetupError('Output Count must be at least 1'); return }
+      if (!(satsEach > 0)) { setSetupError('Sats Per Output must be at least 1'); return }
+      const callbackToken = callbackTokenRef.current
+      const arcUrl = hostUrl.replace(/\/$/, '')
+      setupStopRef.current = false
+      setupRunningRef.current = true
+      blastDuringSetupRef.current = false
       setPhase('setup')
       setSetupStatus('Building setup transaction…')
 
-      const tx = await buildSetupTx({
-        utxos,
-        privateKey,
-        address,
-        outputCount: parseInt(outputCount),
-        satoshisPerOutput: parseInt(satoshisPerOutput)
-      })
-
-      const callbackToken = callbackTokenRef.current
-      const arcUrl = hostUrl.replace(/\/$/, '')
-
-      setSetupStatus('Broadcasting…')
-
-      const headers = {
-        'Content-Type': 'application/octet-stream',
-        'X-CallbackToken': callbackToken
-      }
-      if (apiKey.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`
-      const broadcastRes = await fetch(`${arcUrl}/tx`, {
-        method: 'POST',
-        headers,
-        body: new Uint8Array(tx.toEF()),
-        signal: AbortSignal.timeout(3_000)
-      })
-      const result = await broadcastRes.json()
-      if (!broadcastRes.ok) {
-        throw new Error(result?.detail ?? result?.message ?? `HTTP ${broadcastRes.status}`)
+      async function broadcast(tx) {
+        const headers = {
+          'Content-Type': 'application/octet-stream',
+          'X-CallbackToken': callbackToken
+        }
+        if (apiKey.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`
+        const res = await postWithRetry(`${arcUrl}/tx`, {
+          headers,
+          body: new Uint8Array(tx.toEF())
+        }, { timeoutMs: 30_000, isAborted: () => setupStopRef.current })
+        const text = await res.text()
+        let result = null
+        try { result = JSON.parse(text) } catch {}
+        if (!res.ok) {
+          throw new Error(result?.detail ?? result?.message ?? `HTTP ${res.status}${text ? `: ${text.slice(0, 200)}` : ''}`)
+        }
+        return result ?? {}
       }
 
-      const txid = tx.id('hex')
-      const count = parseInt(outputCount)
-      const satsEach = parseInt(satoshisPerOutput)
+      const sizes = []
+      for (let left = count; left > 0; left -= MAX_OUTPUTS_PER_SETUP_TX) {
+        sizes.push(Math.min(MAX_OUTPUTS_PER_SETUP_TX, left))
+      }
 
-      setSetupTxid(txid)
-      setSetupOutputCount(count)
-      setSetupSatoshisPerOutput(satsEach)
+      // One setup tx spends the UTXOs directly. Several are each funded by an output of a split
+      // tx sized to cover its outputs and fee exactly, so the setup txs carry no change.
+      let setupUtxos = [utxos]
+      let split = null
+      let splitTxid = null
+      if (sizes.length > 1) {
+        const values = sizes.map(n => n * satsEach + estimateFee(1, n, true))
+        setSetupStatus(`Broadcasting split transaction for ${sizes.length} setup txs…`)
+        split = await buildFanoutTx({ utxos, privateKey, address, values })
+        const result = await broadcast(split)
+        splitTxid = split.id('hex')
+        recordTxid(splitTxid)
+        addLog({ type: 'setup', txid: splitTxid, status: result.txStatus ?? 'BROADCAST', msg: `Split tx · ${sizes.length} setup inputs` })
+        setupUtxos = values.map((value, i) => [{ tx_hash: splitTxid, tx_pos: i, value }])
+      }
+
+      // The split's inputs are now spent. Its outputs from `from` onwards (including change) are
+      // still unspent: offer them for import and keep them across reloads so they aren't stranded.
+      function keepUnspentSplit(from) {
+        const lines = split.outputs.slice(from).map((o, j) => `${splitTxid}:${from + j}:${o.satoshis}`)
+        const text = lines.join('\n')
+        saveUnspent(text)
+        setUtxoImport(text)
+        setUtxos(lines.length ? lines.map(l => {
+          const [tx_hash, tx_pos, value] = l.split(':')
+          return { tx_hash, tx_pos: parseInt(tx_pos), value: parseInt(value) }
+        }) : null)
+        addLog({ type: 'info', msg: `Unspent split outputs (in Import UTXOs, saved locally):\n${text}` })
+      }
+
+      // Change outputs back to the address, which the blast never spends.
+      const changeLines = []
+      if (split && split.outputs.length > sizes.length) {
+        changeLines.push(`${splitTxid}:${sizes.length}:${split.outputs[sizes.length].satoshis}`)
+      }
+
+      const done = []
+      let stopped = false
+      for (let i = 0; i < sizes.length; i++) {
+        if (setupStopRef.current) {
+          stopped = true
+          addLog({ type: 'info', msg: `Setup stopped after ${done.length} / ${sizes.length} setup txs` })
+          if (split) keepUnspentSplit(i)
+          break
+        }
+        if (sizes.length > 1) setSetupStatus(`Broadcasting setup ${i + 1} / ${sizes.length}…`)
+        const tx = await buildSetupTx({
+          utxos: setupUtxos[i],
+          privateKey,
+          address,
+          outputCount: sizes[i],
+          satoshisPerOutput: satsEach
+        })
+        let result
+        try {
+          result = await broadcast(tx)
+        } catch (err) {
+          if (split) keepUnspentSplit(i)
+          if (done.length === 0) {
+            if (split) throw new Error(`${err.message}. The split tx was broadcast; its outputs are in Import UTXOs, so Build & Broadcast again to retry.`)
+            throw err
+          }
+          // Keep what was broadcast; split outputs i onwards stay unspent.
+          addLog({ type: 'error', msg: `Setup ${i + 1} / ${sizes.length} failed: ${err.message}. Continuing with ${done.length} setup txs; split ${shortTxid(splitTxid)} outputs ${i}+ are unspent.` })
+          break
+        }
+        const txid = tx.id('hex')
+        if (tx.outputs.length > sizes[i]) changeLines.push(`${txid}:${sizes[i]}:${tx.outputs[sizes[i]].satoshis}`)
+        done.push({ txid, count: sizes[i] })
+        setSetups([...done])
+        setSetupSatoshisPerOutput(satsEach)
+        // A blast started with Stop Setup & Enable Blast owns the output cursor; don't reset it.
+        const vout = blastDuringSetupRef.current ? (loadPersist().nextVout ?? 0) : 0
+        savePersist({ hostUrl, network, setups: done, satoshisPerOutput: satsEach, nextVout: vout })
+        recordTxid(txid)
+        addLog({ type: 'setup', txid, status: result.txStatus ?? 'BROADCAST', msg: `Setup tx · ${sizes[i]} outputs` })
+      }
+
+      if (done.length === sizes.length) {
+        // Offer the change for the next setup; on tstn nothing else would find it again.
+        const text = changeLines.join('\n')
+        saveUnspent(text)
+        setUtxoImport(text)
+        if (text) addLog({ type: 'info', msg: `Change outputs (in Import UTXOs, saved locally):\n${text}` })
+      }
+      const total = done.reduce((s, x) => s + x.count, 0)
+      if (done.length === 0) {
+        setPhase('idle')
+        setSetupStatus('Setup stopped before any setup transaction')
+        return
+      }
+      setSetupStatus(stopped
+        ? `Stopped — ${total.toLocaleString()} outputs in ${done.length} setup txs`
+        : `Ready — ${total.toLocaleString()} outputs available`)
+      // A blast started with Stop Setup & Enable Blast owns the phase and output cursor.
+      if (blastDuringSetupRef.current) return
       setNextVout(0)
-      savePersist({ hostUrl, network, setupTxid: txid, setupOutputCount: count, satoshisPerOutput: satsEach, nextVout: 0 })
-
-      allTxidsRef.current.push(txid)
-      addLog({ type: 'setup', txid, status: result.txStatus ?? 'BROADCAST', msg: `Setup tx · ${count} outputs` })
-      setSetupStatus(`Ready — ${count} outputs available`)
       setPhase('ready')
     } catch (err) {
       setSetupError(err.message)
       setPhase('idle')
       setSetupStatus('')
+    } finally {
+      setupRunningRef.current = false
     }
   }
 
   function handleStartBlast() {
-    if (!setupTxid || phase === 'blasting') {
-      addLog({ type: 'info', msg: 'setupTxid: ' + setupTxid + ' phase: ' + phase })
-    }
+    if (!setupTxid || phase !== 'ready' || workerRef.current) return
+    if (setupRunningRef.current) blastDuringSetupRef.current = true
     if (nextVout >= setupOutputCount) {
       addLog({ type: 'info', msg: 'All outputs spent — reset setup to start again' })
       return
@@ -307,7 +451,7 @@ export default function App() {
 
         if (Array.isArray(txids)) {
           for (const txid of txids) {
-            allTxidsRef.current.push(txid)
+            recordTxid(txid)
             addLog({ type: 'blast', txid, status: 'SENT' })
           }
         }
@@ -320,7 +464,7 @@ export default function App() {
         setStats(s => ({ ...s, errors: s.errors + txCount }))
         if (Array.isArray(txids)) {
           for (const txid of txids) {
-            allTxidsRef.current.push(txid)
+            recordTxid(txid)
             addLog({ type: 'error', txid, msg: error })
           }
         } else {
@@ -338,14 +482,15 @@ export default function App() {
 
     BlastWorker.onerror = (e) => {
       addLog({ type: 'error', msg: `Worker error: ${e.message}` })
+      BlastWorker.terminate()
+      workerRef.current = null
       setPhase('ready')
     }
 
     BlastWorker.postMessage({
       type: 'start',
       hostUrl: arcUrl,
-      setupTxid,
-      setupOutputCount,
+      setups,
       satoshisPerOutput: setupSatoshisPerOutput,
       startVout: nextVout,
       batchSize: batch,
@@ -370,14 +515,14 @@ export default function App() {
 
   function handleResumeFromSaved() {
     const saved = loadPersist()
-    if (!saved.setupTxid) return
-    setSetupTxid(saved.setupTxid)
-    setSetupOutputCount(saved.setupOutputCount ?? 0)
+    const savedSetups = loadSetups(saved)
+    if (savedSetups.length === 0) return
+    setSetups(savedSetups)
     setSetupSatoshisPerOutput(saved.satoshisPerOutput ?? 24)
     setNextVout(saved.nextVout ?? 0)
     if (saved.hostUrl) setHostUrl(saved.hostUrl)
     setPhase('ready')
-    addLog({ type: 'info', msg: `Resumed: txid ${shortTxid(saved.setupTxid)}, next vout ${saved.nextVout ?? 0}` })
+    addLog({ type: 'info', msg: `Resumed: ${savedSetups.length} setup txs from ${shortTxid(savedSetups[0].txid)}, next output ${saved.nextVout ?? 0}` })
   }
 
   useEffect(() => {
@@ -387,8 +532,11 @@ export default function App() {
   }, [])
 
   const saved = loadPersist()
-  const hasResume = Boolean(saved.setupTxid)
-  const canFetchUtxos = Boolean(address) && Boolean(hostUrl.trim()) && phase === 'idle'
+  const savedSetups = loadSetups(saved)
+  const hasResume = savedSetups.length > 0
+  // tstn (the scaling test network) has no WhatsOnChain API; import UTXOs instead.
+  const canFetchUtxos = Boolean(address) && Boolean(hostUrl.trim()) && phase === 'idle' && network !== 'tstn'
+  const canImportUtxos = Boolean(address) && Boolean(utxoImport.trim()) && phase === 'idle'
   const canBroadcastSetup = utxos !== null && utxos.length > 0 && phase === 'idle'
   const canStartBlast = phase === 'ready' && Boolean(setupTxid) && nextVout < setupOutputCount
   const remaining = setupOutputCount - nextVout
@@ -493,6 +641,7 @@ export default function App() {
                 <select value={network} onChange={e => changeNetwork(e.target.value)} disabled={phase === 'blasting'}>
                   <option value="main">Mainnet</option>
                   <option value="test">Testnet</option>
+                  <option value="tstn">Scaling Testnet (tstn)</option>
                 </select>
               </div>
             </div>
@@ -502,8 +651,8 @@ export default function App() {
           {hasResume && phase === 'idle' && (
             <div className="resume-banner">
               <strong>Saved session found</strong>
-              txid: {shortTxid(saved.setupTxid)}<br />
-              next vout: {saved.nextVout ?? 0} / {saved.setupOutputCount ?? '?'}
+              txid: {shortTxid(savedSetups[0]?.txid)}{savedSetups.length > 1 && ` + ${savedSetups.length - 1} more`}<br />
+              next output: {saved.nextVout ?? 0} / {savedSetups.reduce((s, x) => s + x.count, 0)}
               <button className="btn btn-warn" style={{ marginTop: 8 }} onClick={handleResumeFromSaved}>
                 Resume
               </button>
@@ -516,7 +665,7 @@ export default function App() {
             <div className="section-body">
               <div className="field">
                 <label>Output Count</label>
-                <input type="number" value={outputCount} onChange={e => setOutputCount(e.target.value)} min={1} max={10000} disabled={phase !== 'idle'} />
+                <input type="number" value={outputCount} onChange={e => setOutputCount(e.target.value)} min={1} disabled={phase !== 'idle'} />
               </div>
               <div className="field">
                 <label>Sats Per Output</label>
@@ -539,19 +688,33 @@ export default function App() {
               <button className="btn btn-secondary" onClick={handleFetchUTXOs} disabled={!canFetchUtxos}>
                 Fetch UTXOs
               </button>
+              <div className="field">
+                <label>Import UTXOs</label>
+                <textarea
+                  value={utxoImport}
+                  onChange={e => setUtxoImport(e.target.value)}
+                  placeholder="Funding tx hex (EF or raw), or txid:vout:satoshis per line"
+                  rows={3}
+                  spellCheck={false}
+                  disabled={phase !== 'idle'}
+                />
+              </div>
+              <button className="btn btn-secondary" onClick={handleImportUTXOs} disabled={!canImportUtxos}>
+                Import UTXOs
+              </button>
               <button className="btn btn-primary" onClick={handleBroadcastSetup} disabled={!canBroadcastSetup}>
                 Build & Broadcast
               </button>
 
               {phase === 'setup' && (
-                <button className="btn btn-secondary" onClick={() => { setPhase('ready'); setSetupStatus('Manually enabled') }}>
-                  Enable Blast Manually
+                <button className="btn btn-secondary" onClick={() => { setupStopRef.current = true; setPhase('ready'); setSetupStatus('Manually enabled — setup stops after the current transaction') }}>
+                  Stop Setup &amp; Enable Blast
                 </button>
               )}
 
               {(phase === 'ready' || phase === 'blasting') && setupTxid && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div className="status-text ok">Setup: <TxidCopy txid={setupTxid} /></div>
+                  <div className="status-text ok">Setup: <TxidCopy txid={setupTxid} />{setups.length > 1 && ` + ${setups.length - 1} more`}</div>
                   <div className="status-text ok">{remaining.toLocaleString()} / {setupOutputCount.toLocaleString()} remaining</div>
                   <button className="btn btn-secondary" style={{ marginTop: 4 }} onClick={resetSetup} disabled={phase === 'blasting'}>
                     Reset Setup
@@ -574,6 +737,10 @@ export default function App() {
                 <input type="number" value={batchSize} onChange={e => setBatchSize(e.target.value)} min={1} max={1000} disabled={phase === 'blasting'} />
               </div>
 
+              {network === 'tstn' && !apiKey.trim() && parseInt(batchSize) > 1 && (
+                <div className="status-text warn">Without an API key the tstn broadcaster accepts one transaction per /txs request; set Batch Size to 1.</div>
+              )}
+
               {phase === 'blasting' && (
                 <div className="tps-display">
                   {stats.tps} <span style={{ fontSize: 12, color: 'var(--muted)' }}>TPS</span>
@@ -594,10 +761,10 @@ export default function App() {
               </div>
 
               <div className="btn-row">
-                <button className="btn btn-primary" onClick={handleStartBlast}>
+                <button className="btn btn-primary" onClick={handleStartBlast} disabled={!canStartBlast}>
                   Start Blast
                 </button>
-                <button className="btn btn-danger" onClick={handleAbort}>
+                <button className="btn btn-danger" onClick={handleAbort} disabled={phase !== 'blasting'}>
                   Abort
                 </button>
               </div>
