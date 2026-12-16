@@ -68,6 +68,25 @@ Broadcast requests include `X-CallbackToken` to associate them with the status s
 - A successful HTTP response increments the sent count. Use the status stream or a transaction lookup to check acceptance and confirmation.
 - Failed batches advance the saved output cursor and are not retried automatically. A timeout can leave the broadcast outcome uncertain; inspect the exported transaction IDs before reusing outputs.
 
+## Run in a cluster
+
+`cli/` is a headless version for load-testing a broadcaster from inside Kubernetes. It is built into `ghcr.io/bsv-blockchain-demos/blast:<commit sha>` by `.github/workflows/image.yml` on every push to `main` that touches it.
+
+Each process makes a throwaway key, asks the teranode-coinbase service (`RequestFunds` over gRPC) for funding transactions, and submits them to the broadcaster with `POST /tx`. It then spends each output back to itself minus `FEE_SATS` in `POST /txs` batches at `TPS`, so the funds last for a long time. It keeps `SSE_CONNECTIONS` `/events` streams open and prints one JSON stats line every `STATS_INTERVAL_S` seconds. `TPS=0` runs only the SSE listeners.
+
+| Variable | Default |
+| --- | --- |
+| `BROADCASTER_URL` | `http://api-server.arcade-v2.svc.cluster.local:8080` |
+| `SSE_URL` | `http://sse.arcade-v2.svc.cluster.local:8082` |
+| `COINBASE_GRPC` | `coinbase.dev-ovh-1-scale-2.svc.cluster.local:8093` |
+| `TPS`, `BATCH_SIZE`, `MAX_INFLIGHT` | `100`, `50`, `8` |
+| `FUNDING_REQUESTS`, `SPLITS` | `10`, `900` (spendable outputs = requests x splits) |
+| `FEE_SATS`, `TIMEOUT_MS` | `25`, `10000` |
+| `SSE_CONNECTIONS`, `STATS_INTERVAL_S` | `1`, `10` |
+| `API_KEY`, `CALLBACK_TOKEN` | empty, random UUID |
+
+Signing runs on one core, at roughly 500-700 transactions per second per process. Run more replicas for higher load. `npm test` covers the gRPC framing and the recycle transaction.
+
 ## Source guide
 
 | File | Responsibility |

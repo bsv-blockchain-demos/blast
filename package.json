@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "cli": "node cli/blast.mjs",
+    "test": "node --test cli/blast.test.mjs"
   },
   "dependencies": {
     "@bsv/sdk": "^2.0.14",
