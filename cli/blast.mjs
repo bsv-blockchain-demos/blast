@@ -53,16 +53,29 @@ async function post(path, body) {
   return fetch(`${cfg.apiUrl}${path}`, { method: 'POST', headers: headers(), body, signal: AbortSignal.timeout(cfg.timeoutMs) })
 }
 
+async function fundOnce() {
+  // Coinbase broadcasts the funding tx to teranode itself: it pays zero fee, which
+  // teranode accepts (minminingtxfee=0) but the broadcaster's fee floor rejects.
+  const tx = Transaction.fromEF([...await requestFunds(cfg.coinbase, address, cfg.splits)])
+  const outs = ownOutputs(tx, lockingScriptHex).filter(u => u.satoshis > cfg.feeSats)
+  pool.push(...outs)
+  log({ msg: 'funded', txid: tx.id('hex'), outputs: outs.length, satsEach: outs[0]?.satoshis, pool: pool.length })
+}
+
 let funded = 0
 async function fund() {
-  for (; funded < cfg.fundingRequests; funded++) {
-    // Coinbase broadcasts the funding tx to teranode itself: it pays zero fee, which
-    // teranode accepts (minminingtxfee=0) but the broadcaster's fee floor rejects.
-    const tx = Transaction.fromEF([...await requestFunds(cfg.coinbase, address, cfg.splits)])
-    const outs = ownOutputs(tx, lockingScriptHex).filter(u => u.satoshis > cfg.feeSats)
-    pool.push(...outs)
-    log({ msg: 'funded', txid: tx.id('hex'), outputs: outs.length, satsEach: outs[0]?.satoshis, pool: pool.length })
-  }
+  for (; funded < cfg.fundingRequests; funded++) await fundOnce()
+}
+
+// Coinbase outputs are small (~200 sats on tstn), so each recycle chain turns to dust
+// after a few spends. Top the pool up whenever it falls below half its funded size.
+let refilling = false
+function refillIfLow() {
+  if (refilling || pool.length >= (cfg.fundingRequests * cfg.splits) / 2) return
+  refilling = true
+  fundOnce()
+    .catch(err => log({ msg: 'refill failed', error: err.message }))
+    .finally(() => { refilling = false })
 }
 
 async function sendBatch(utxos) {
@@ -99,6 +112,7 @@ async function sendBatch(utxos) {
 }
 
 function tick() {
+  refillIfLow()
   if (inflight >= cfg.maxInflight || pool.length === 0) { stats.starved++; return }
   inflight++
   sendBatch(pool.splice(0, cfg.batchSize)).finally(() => { inflight-- })
