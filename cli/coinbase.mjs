@@ -11,10 +11,11 @@ function varint(n) {
 }
 
 // RequestFundsRequest { string address = 1; bool disableDistribute = 2; uint32 splits = 3; }
-// disableDistribute=true: we broadcast the funding tx through the broadcaster ourselves.
+// disableDistribute is left false (proto3 default, so omitted): coinbase broadcasts the
+// funding tx to teranode before it returns.
 export function encodeRequestFunds(address, splits) {
   const a = Buffer.from(address)
-  return Buffer.from([0x0a, ...varint(a.length), ...a, 0x10, 1, 0x18, ...varint(splits)])
+  return Buffer.from([0x0a, ...varint(a.length), ...a, 0x18, ...varint(splits)])
 }
 
 // RequestFundsResponse { bytes tx = 1; } — tx is extended format (EF).

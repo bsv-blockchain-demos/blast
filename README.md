@@ -72,7 +72,7 @@ Broadcast requests include `X-CallbackToken` to associate them with the status s
 
 `cli/` is a headless version for load-testing a broadcaster from inside Kubernetes. It is built into `ghcr.io/bsv-blockchain-demos/blast:<commit sha>` by `.github/workflows/image.yml` on every push to `main` that touches it.
 
-Each process makes a throwaway key, asks the teranode-coinbase service (`RequestFunds` over gRPC) for funding transactions, and submits them to the broadcaster with `POST /tx`. It then spends each output back to itself minus `FEE_SATS` in `POST /txs` batches at `TPS`, so the funds last for a long time. It keeps `SSE_CONNECTIONS` `/events` streams open and prints one JSON stats line every `STATS_INTERVAL_S` seconds. `TPS=0` runs only the SSE listeners.
+Each process makes a throwaway key, asks the teranode-coinbase service (`RequestFunds` over gRPC) for funding transactions, which coinbase broadcasts to teranode itself (they pay no fee, so a broadcaster's fee floor would reject them). It then spends each output back to itself minus `FEE_SATS` in `POST /txs` batches at `TPS`, so the funds last for a long time. It keeps `SSE_CONNECTIONS` `/events` streams open and prints one JSON stats line every `STATS_INTERVAL_S` seconds. `TPS=0` runs only the SSE listeners.
 
 | Variable | Default |
 | --- | --- |

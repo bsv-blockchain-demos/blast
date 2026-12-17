@@ -56,11 +56,9 @@ async function post(path, body) {
 let funded = 0
 async function fund() {
   for (; funded < cfg.fundingRequests; funded++) {
-    const ef = await requestFunds(cfg.coinbase, address, cfg.splits)
-    const tx = Transaction.fromEF([...ef])
-    const res = await post('/tx', new Uint8Array(ef))
-    const text = await res.text()
-    if (!res.ok || /"txStatus"\s*:\s*"REJECTED"/.test(text)) throw new Error(`funding tx ${tx.id('hex')} not accepted: HTTP ${res.status} ${text.slice(0, 300)}`)
+    // Coinbase broadcasts the funding tx to teranode itself: it pays zero fee, which
+    // teranode accepts (minminingtxfee=0) but the broadcaster's fee floor rejects.
+    const tx = Transaction.fromEF([...await requestFunds(cfg.coinbase, address, cfg.splits)])
     const outs = ownOutputs(tx, lockingScriptHex).filter(u => u.satoshis > cfg.feeSats)
     pool.push(...outs)
     log({ msg: 'funded', txid: tx.id('hex'), outputs: outs.length, satsEach: outs[0]?.satoshis, pool: pool.length })

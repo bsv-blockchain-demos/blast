@@ -5,8 +5,8 @@ import { PrivateKey, P2PKH, Transaction, Spend } from '@bsv/sdk'
 import { encodeRequestFunds, decodeRequestFunds, requestFunds } from './coinbase.mjs'
 import { buildRecycleTx, ownOutputs } from './tx.mjs'
 
-test('RequestFunds request encodes address, disableDistribute and splits', () => {
-  assert.deepEqual([...encodeRequestFunds('ab', 900)], [0x0a, 2, 0x61, 0x62, 0x10, 1, 0x18, 0x84, 0x07])
+test('RequestFunds request encodes address and splits, leaving distribution to coinbase', () => {
+  assert.deepEqual([...encodeRequestFunds('ab', 900)], [0x0a, 2, 0x61, 0x62, 0x18, 0x84, 0x07])
 })
 
 test('RequestFunds response decodes a multi-byte length tx field', () => {
