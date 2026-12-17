@@ -16,7 +16,7 @@ function num(name, def, min = 0) {
 const cfg = {
   apiUrl: env('BROADCASTER_URL', 'http://api-server.arcade-v2.svc.cluster.local:8080').replace(/\/$/, ''),
   sseUrl: env('SSE_URL', 'http://sse.arcade-v2.svc.cluster.local:8082').replace(/\/$/, ''),
-  coinbase: env('COINBASE_GRPC', 'coinbase.dev-ovh-1-scale-2.svc.cluster.local:8093'),
+  coinbase: env('COINBASE_GRPC', 'coinbase.dev-ovh-1-scale-1.svc.cluster.local:8093'),
   apiKey: env('API_KEY', ''),
   callbackToken: env('CALLBACK_TOKEN', crypto.randomUUID()),
   tps: num('TPS', 100),

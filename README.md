@@ -78,7 +78,7 @@ Each process makes a throwaway key, asks the teranode-coinbase service (`Request
 | --- | --- |
 | `BROADCASTER_URL` | `http://api-server.arcade-v2.svc.cluster.local:8080` |
 | `SSE_URL` | `http://sse.arcade-v2.svc.cluster.local:8082` |
-| `COINBASE_GRPC` | `coinbase.dev-ovh-1-scale-2.svc.cluster.local:8093` |
+| `COINBASE_GRPC` | `coinbase.dev-ovh-1-scale-1.svc.cluster.local:8093` |
 | `TPS`, `BATCH_SIZE`, `MAX_INFLIGHT` | `100`, `50`, `8` |
 | `FUNDING_REQUESTS`, `SPLITS` | `10`, `900` (spendable outputs = requests x splits) |
 | `FEE_SATS`, `TIMEOUT_MS` | `25`, `10000` |
